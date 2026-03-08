@@ -6,6 +6,9 @@ param(
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoPath = (Resolve-Path $RepoPath).Path
 
+# Load Windows Forms for folder picker dialog
+Add-Type -AssemblyName System.Windows.Forms
+
 Write-Host "GitTools Branch Visualizer" -ForegroundColor Cyan
 Write-Host "  Repo: $RepoPath"
 Write-Host "  Port: $Port"
@@ -176,6 +179,55 @@ try {
                     $bytes = [System.Text.Encoding]::UTF8.GetBytes($jsonData)
                     $response.ContentType = "application/json; charset=utf-8"
                     $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                }
+                "/pick-repo" {
+                    # FolderBrowserDialog requires an STA runspace
+                    $rs = [RunspaceFactory]::CreateRunspace()
+                    $rs.ApartmentState = [System.Threading.ApartmentState]::STA
+                    $rs.Open()
+                    $ps = [PowerShell]::Create().AddScript({
+                        param($startPath)
+                        Add-Type -AssemblyName System.Windows.Forms
+                        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+                        $dlg.Description = "Select a Git repository folder"
+                        $dlg.SelectedPath = $startPath
+                        $dlg.ShowNewFolderButton = $false
+                        $result = $dlg.ShowDialog()
+                        if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
+                            return $dlg.SelectedPath
+                        }
+                        return $null
+                    }).AddArgument($RepoPath)
+                    $ps.Runspace = $rs
+                    $picked = $ps.Invoke() | Select-Object -First 1
+                    $ps.Dispose()
+                    $rs.Close()
+                    if ($picked) {
+                        Push-Location $picked
+                        $isGitRepo = git rev-parse --is-inside-work-tree 2>$null
+                        Pop-Location
+                        if ($isGitRepo -eq "true") {
+                            $RepoPath = $picked
+                            Write-Host "  Switched to repo: $RepoPath" -ForegroundColor Cyan
+                            $jsonData = Export-GitData
+                            $commitCount = ($jsonData | ConvertFrom-Json).commits.Count
+                            Write-Host "  Exported: $commitCount commits" -ForegroundColor Green
+                            $bytes = [System.Text.Encoding]::UTF8.GetBytes($jsonData)
+                            $response.ContentType = "application/json; charset=utf-8"
+                            $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                        } else {
+                            $err = @{ error = "Not a git repository: $picked" } | ConvertTo-Json
+                            $bytes = [System.Text.Encoding]::UTF8.GetBytes($err)
+                            $response.ContentType = "application/json; charset=utf-8"
+                            $response.StatusCode = 400
+                            $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                        }
+                    } else {
+                        # User cancelled — return current data unchanged
+                        $bytes = [System.Text.Encoding]::UTF8.GetBytes($jsonData)
+                        $response.ContentType = "application/json; charset=utf-8"
+                        $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                    }
                 }
                 "/stop" {
                     $bytes = [System.Text.Encoding]::UTF8.GetBytes('{"status":"stopping"}')

@@ -13,7 +13,8 @@ body { font-family: 'Segoe UI', Consolas, monospace; background: #1e1e1e; color:
 }
 #toolbar h1 { font-size: 14px; color: #569cd6; }
 .info { font-size: 12px; }
-.repo-name { color: #dcdcaa; }
+.repo-name { color: #dcdcaa; cursor: pointer; text-decoration: underline; text-decoration-style: dotted; }
+.repo-name:hover { color: #fff; }
 .branch-name { color: #4ec9b0; }
 .export-time { color: #6a9955; font-size: 11px; }
 #toolbar button {
@@ -32,13 +33,16 @@ canvas { display: block; cursor: default; }
 <body>
 <div id="toolbar">
     <h1>GitTools</h1>
-    <span class="info"><span class="repo-name" id="repoName"></span></span>
+    <span class="info"><span class="repo-name" id="repoName" title="Click to pick a different repo folder" onclick="pickRepo()"></span></span>
     <span class="info">HEAD: <span class="branch-name" id="branchName"></span></span>
     <select id="branchFilter">
         <option value="active">Active branches</option>
         <option value="connected">All connected branches</option>
         <option value="all">All branches</option>
     </select>
+    <label style="font-size:11px;display:flex;align-items:center;gap:4px;cursor:pointer">
+        <input type="checkbox" id="expandAll"> Expand all
+    </label>
     <button onclick="refresh()">Refresh</button>
     <span class="export-time" id="exportTime"></span>
 </div>
@@ -62,6 +66,17 @@ let expandedGroups = new Set();
 
 async function loadData() {
     gitData = await (await fetch('/git-data.json')).json();
+    updateHeader(); draw();
+}
+async function pickRepo() {
+    const resp = await fetch('/pick-repo');
+    if (!resp.ok) {
+        const err = await resp.json();
+        alert(err.error || 'Failed to pick repo');
+        return;
+    }
+    gitData = await resp.json();
+    expandedGroups.clear();
     updateHeader(); draw();
 }
 async function refresh() {
@@ -162,11 +177,12 @@ function draw() {
     if (group.length) displayNodes.push({type:'group', commits:group, id:'g_'+group[0].hash});
 
     // Flatten for rendering (expand groups if toggled)
+    const expandAll = document.getElementById('expandAll').checked;
     const rows = []; // each: {hash, commit, isGroupLabel, groupId, groupCount, lane}
     displayNodes.forEach(n => {
         if (n.type === 'commit') {
             rows.push({hash: n.commit.hash, commit: n.commit});
-        } else if (expandedGroups.has(n.id)) {
+        } else if (expandAll || expandedGroups.has(n.id)) {
             n.commits.forEach(c => rows.push({hash: c.hash, commit: c}));
             rows.push({isGroupLabel: true, groupId: n.id, groupCount: n.commits.length, label: `collapse ${n.commits.length} commits`, hash: '_collapse_'+n.id, parentLane: null});
         } else {
@@ -582,6 +598,7 @@ document.getElementById('graph').addEventListener('click', function(e) {
 });
 
 document.getElementById('branchFilter').addEventListener('change', () => { expandedGroups.clear(); draw(); });
+document.getElementById('expandAll').addEventListener('change', draw);
 window.addEventListener('load', loadData);
 </script>
 </body>
