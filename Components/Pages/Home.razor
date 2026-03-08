@@ -3,6 +3,7 @@
 @using GitTools.Models
 @using GitTools.Services
 @inject GitDataService GitService
+@inject RepoPickerService PickerService
 @inject IJSRuntime JS
 
 <PageTitle>GitTools</PageTitle>
@@ -12,21 +13,35 @@
     <span class="info">
         <span class="repo-name" title="Click to change repository" @onclick="PickRepo">@repoName</span>
     </span>
-    <span class="info">HEAD: <span class="branch-name">@branchName</span></span>
+    <span class="info">HEAD:
+        <select class="head-select" @bind="viewHead" @bind:after="Redraw">
+            <option value="">-- ACTIVE --</option>
+            @if (gitData != null)
+            {
+                @foreach (var b in gitData.Branches.Where(b => !b.Remote).OrderBy(b => b.Name))
+                {
+                    <option value="@b.Tip">@b.Name</option>
+                }
+            }
+        </select>
+    </span>
     <select @bind="filterMode" @bind:after="Redraw">
         <option value="active">Active branches</option>
         <option value="connected">All connected branches</option>
         <option value="all">All branches</option>
     </select>
-    <label class="expand-label">
-        <input type="checkbox" @bind="expandAll" @bind:after="Redraw" /> Expand all
-    </label>
     <button @onclick="Refresh">Refresh</button>
     <span class="export-time">@exportTime</span>
 </div>
 
-<div id="graph-container">
-    <canvas id="graph"></canvas>
+<div id="main-container">
+    <div id="graph-pane">
+        <canvas id="graph"></canvas>
+    </div>
+    <div id="resize-handle"></div>
+    <div id="commit-pane">
+        <div id="commit-list"></div>
+    </div>
 </div>
 
 <div class="version-label">v@(GitTools.AppVersion.Version)</div>
@@ -35,19 +50,136 @@
 {
     <div class="modal-overlay" @onclick="CloseRepoPicker">
         <div class="modal-dialog" @onclick:stopPropagation="true">
-            <h3>Enter repository path</h3>
-            <input type="text" @bind="repoPickerPath" @onkeyup="OnRepoPickerKey" placeholder="C:\path\to\repo" />
+            <h3>Open Repository</h3>
+            <div class="picker-help">
+                Type a local folder path to browse — git repos are highlighted.
+                Or switch to <strong>Clone URL</strong> to clone from GitHub/GitLab.
+            </div>
+
+            @* Tab row *@
+            <div class="picker-tabs">
+                <button class="picker-tab @(pickerMode == "path" ? "active" : "")" @onclick='() => pickerMode = "path"'>Local Path</button>
+                <button class="picker-tab @(pickerMode == "clone" ? "active" : "")" @onclick='() => pickerMode = "clone"'>Clone URL</button>
+            </div>
+
+            @if (pickerMode == "path")
+            {
+                @* Path input with autocomplete *@
+                <div class="picker-input-wrap">
+                    <input type="text" @bind="repoPickerPath" @bind:event="oninput" @bind:after="OnPathInput"
+                           @onkeydown="OnPathKeyDown" placeholder="C:\path\to\repo" autocomplete="off" />
+                    @if (pathIsRepo)
+                    {
+                        <span class="repo-indicator">git repo</span>
+                    }
+                </div>
+                <div class="picker-search-row">
+                    <button class="btn-search" @onclick="SearchLocalGit" disabled="@isSearching">
+                        @(isSearching ? "Searching..." : "Search .git repos below")
+                    </button>
+                    @if (isSearching)
+                    {
+                        <span class="search-count">Found @searchResults.Count so far...</span>
+                    }
+                </div>
+
+                @* Suggestions dropdown *@
+                @if (suggestions.Count > 0)
+                {
+                    <div class="suggestions-list">
+                        @for (var i = 0; i < suggestions.Count; i++)
+                        {
+                            var idx = i;
+                            var s = suggestions[i];
+                            <div class="suggestion-item @(s.IsGitRepo ? "is-repo" : "") @(idx == selectedSuggestionIdx ? "selected" : "")"
+                                 @onclick="() => AcceptSuggestion(s)">
+                                @if (s.IsGitRepo) { <span class="repo-icon">*</span> }
+                                @s.DisplayName
+                                <span class="suggestion-path">@s.FullPath</span>
+                            </div>
+                        }
+                    </div>
+                }
+
+                @* Search results *@
+                @if (searchResults.Count > 0)
+                {
+                    <div class="picker-section">
+                        <div class="picker-section-header">Search Results (@searchResults.Count repos)</div>
+                        @foreach (var r in searchResults)
+                        {
+                            <div class="recent-item" @onclick="() => SelectPath(r.FullPath)">
+                                <span class="recent-name">@r.DisplayName</span>
+                                <span class="recent-path">@r.FullPath</span>
+                            </div>
+                        }
+                    </div>
+                }
+
+                @* Nearby repos (auto-scanned from recent neighborhoods) *@
+                @if (nearbyRepos.Count > 0)
+                {
+                    <div class="picker-section">
+                        <div class="picker-section-header">Discovered Nearby</div>
+                        @foreach (var r in nearbyRepos)
+                        {
+                            <div class="recent-item" @onclick="() => SelectPath(r.FullPath)">
+                                <span class="recent-name">@r.DisplayName</span>
+                                <span class="recent-path">@r.FullPath</span>
+                            </div>
+                        }
+                    </div>
+                }
+
+                @* Recent repos *@
+                @if (recentRepos.Count > 0)
+                {
+                    <div class="picker-section">
+                        <div class="picker-section-header">Recent</div>
+                        @foreach (var r in recentRepos)
+                        {
+                            <div class="recent-item">
+                                <span @onclick="() => SelectPath(r.Path)">
+                                    <span class="recent-name">@r.Name</span>
+                                    <span class="recent-path">@r.Path</span>
+                                </span>
+                                <span class="remove-btn" title="Remove from recents" @onclick="() => RemoveRecent(r.Path)">x</span>
+                            </div>
+                        }
+                    </div>
+                }
+
+                <div class="modal-buttons">
+                    <button @onclick="ConfirmRepoPicker">Open</button>
+                    <button class="btn-cancel" @onclick="CloseRepoPicker">Cancel</button>
+                </div>
+            }
+            else
+            {
+                @* Clone URL mode *@
+                <input type="text" @bind="cloneUrl" @onkeyup="OnCloneKeyUp"
+                       placeholder="https://github.com/owner/repo" disabled="@isCloning" />
+
+                @if (isCloning)
+                {
+                    <div class="clone-status">Cloning repository...</div>
+                }
+
+                <div class="modal-buttons">
+                    <button @onclick="CloneAndOpen" disabled="@isCloning">Clone &amp; Open</button>
+                    <button class="btn-cancel" @onclick="CloseRepoPicker">Cancel</button>
+                </div>
+            }
+
             @if (!string.IsNullOrEmpty(repoPickerError))
             {
                 <div class="picker-error">@repoPickerError</div>
             }
-            <div class="modal-buttons">
-                <button @onclick="ConfirmRepoPicker">Open</button>
-                <button class="btn-cancel" @onclick="CloseRepoPicker">Cancel</button>
-            </div>
         </div>
     </div>
 }
+
+@implements IDisposable
 
 @code {
     private GitData? gitData;
@@ -55,18 +187,58 @@
     private string branchName = "";
     private string exportTime = "";
     private string filterMode = "active";
-    private bool expandAll;
+    private string viewHead = "";
 
+    // Repo picker state
     private bool showRepoPicker;
+    private string pickerMode = "path";
     private string repoPickerPath = "";
     private string repoPickerError = "";
+    private bool pathIsRepo;
+    private List<DirectorySuggestion> suggestions = [];
+    private int selectedSuggestionIdx = -1;
+    private List<RecentRepo> recentRepos = [];
+    private List<DirectorySuggestion> nearbyRepos = [];
+
+    // Search state
+    private bool isSearching;
+    private List<DirectorySuggestion> searchResults = [];
+    private CancellationTokenSource? searchCts;
+
+    // Clone state
+    private string cloneUrl = "";
+    private bool isCloning;
+    private CancellationTokenSource? cloneCts;
+
+    // Debounce
+    private CancellationTokenSource? autocompleteCts;
+
+    private DotNetObjectReference<Home>? dotNetRef;
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (firstRender)
         {
+            dotNetRef = DotNetObjectReference.Create(this);
+            await JS.InvokeVoidAsync("gitGraph.setDotNetRef", dotNetRef);
             await LoadData();
         }
+    }
+
+    [JSInvokable]
+    public async Task SetViewHead(string commitHash)
+    {
+        viewHead = commitHash;
+        StateHasChanged();
+        await SendDataToJs();
+    }
+
+    public void Dispose()
+    {
+        dotNetRef?.Dispose();
+        autocompleteCts?.Cancel();
+        searchCts?.Cancel();
+        cloneCts?.Cancel();
     }
 
     private async Task LoadData()
@@ -77,15 +249,8 @@
         await SendDataToJs();
     }
 
-    private async Task Refresh()
-    {
-        await LoadData();
-    }
-
-    private async Task Redraw()
-    {
-        await SendDataToJs();
-    }
+    private async Task Refresh() => await LoadData();
+    private async Task Redraw() => await SendDataToJs();
 
     private void UpdateHeader()
     {
@@ -98,27 +263,146 @@
     private async Task SendDataToJs()
     {
         if (gitData == null) return;
-        await JS.InvokeVoidAsync("gitGraph.draw", gitData, filterMode, expandAll);
+        var effectiveHead = string.IsNullOrEmpty(viewHead) ? gitData.HeadCommit : viewHead;
+        await JS.InvokeVoidAsync("gitGraph.draw", gitData, filterMode, effectiveHead);
     }
 
-    private void PickRepo()
+    // ── Repo picker ───────────────────────────────────────────────
+
+    private async Task PickRepo()
     {
         repoPickerPath = GitService.RepoPath;
         repoPickerError = "";
+        pickerMode = "path";
+        suggestions = [];
+        selectedSuggestionIdx = -1;
+        pathIsRepo = false;
+        cloneUrl = "";
+        isCloning = false;
+        isSearching = false;
+        searchResults = [];
         showRepoPicker = true;
+
+        recentRepos = PickerService.GetRecentRepos();
+        nearbyRepos = await PickerService.GetNearbyRepos();
     }
 
     private void CloseRepoPicker()
     {
         showRepoPicker = false;
+        searchCts?.Cancel();
+        cloneCts?.Cancel();
     }
 
-    private async Task OnRepoPickerKey(KeyboardEventArgs e)
+    // ── Path autocomplete ─────────────────────────────────────────
+
+    private async Task OnPathInput()
     {
-        if (e.Key == "Enter")
-            await ConfirmRepoPicker();
+        // Cancel previous autocomplete
+        autocompleteCts?.Cancel();
+        autocompleteCts = new CancellationTokenSource();
+        var token = autocompleteCts.Token;
+
+        selectedSuggestionIdx = -1;
+
+        try
+        {
+            // Debounce 150ms
+            await Task.Delay(150, token);
+            if (token.IsCancellationRequested) return;
+
+            // Check if current path is already a repo
+            pathIsRepo = !string.IsNullOrEmpty(repoPickerPath) &&
+                         Directory.Exists(repoPickerPath) &&
+                         Directory.Exists(Path.Combine(repoPickerPath, ".git"));
+
+            suggestions = await PickerService.GetSuggestions(repoPickerPath);
+            StateHasChanged();
+        }
+        catch (TaskCanceledException) { }
+    }
+
+    private async Task OnPathKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "ArrowDown" && suggestions.Count > 0)
+        {
+            selectedSuggestionIdx = Math.Min(selectedSuggestionIdx + 1, suggestions.Count - 1);
+        }
+        else if (e.Key == "ArrowUp" && suggestions.Count > 0)
+        {
+            selectedSuggestionIdx = Math.Max(selectedSuggestionIdx - 1, 0);
+        }
+        else if (e.Key == "Tab" && selectedSuggestionIdx >= 0 && selectedSuggestionIdx < suggestions.Count)
+        {
+            AcceptSuggestion(suggestions[selectedSuggestionIdx]);
+        }
+        else if (e.Key == "Enter")
+        {
+            if (selectedSuggestionIdx >= 0 && selectedSuggestionIdx < suggestions.Count)
+                AcceptSuggestion(suggestions[selectedSuggestionIdx]);
+            else
+                await ConfirmRepoPicker();
+        }
         else if (e.Key == "Escape")
-            CloseRepoPicker();
+        {
+            if (suggestions.Count > 0)
+                suggestions = [];
+            else
+                CloseRepoPicker();
+        }
+    }
+
+    private void AcceptSuggestion(DirectorySuggestion s)
+    {
+        repoPickerPath = s.FullPath + "\\";
+        suggestions = [];
+        selectedSuggestionIdx = -1;
+        pathIsRepo = s.IsGitRepo;
+        // Re-trigger autocomplete for the new path
+        _ = OnPathInput();
+    }
+
+    // ── Search for .git repos ───────────────────────────────────────
+
+    private async Task SearchLocalGit()
+    {
+        var searchRoot = repoPickerPath.TrimEnd('\\', '/');
+        if (string.IsNullOrWhiteSpace(searchRoot) || !Directory.Exists(searchRoot))
+        {
+            repoPickerError = "Enter a valid folder path to search from.";
+            return;
+        }
+
+        repoPickerError = "";
+        isSearching = true;
+        searchResults = [];
+        searchCts?.Cancel();
+        searchCts = new CancellationTokenSource();
+        var token = searchCts.Token;
+
+        try
+        {
+            searchResults = await PickerService.SearchForRepos(searchRoot, token);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            repoPickerError = ex.Message;
+        }
+        finally
+        {
+            isSearching = false;
+            StateHasChanged();
+        }
+    }
+
+    // ── Open local path ───────────────────────────────────────────
+
+    private void SelectPath(string path)
+    {
+        repoPickerPath = path;
+        pathIsRepo = Directory.Exists(path) && Directory.Exists(Path.Combine(path, ".git"));
+        suggestions = [];
     }
 
     private async Task ConfirmRepoPicker()
@@ -126,14 +410,57 @@
         repoPickerError = "";
         try
         {
-            GitService.SetRepoPath(repoPickerPath);
+            GitService.SetRepoPath(repoPickerPath.TrimEnd('\\', '/'));
+            PickerService.AddRecentRepo(GitService.RepoPath);
             showRepoPicker = false;
-            expandAll = false;
             await LoadData();
         }
         catch (Exception ex)
         {
             repoPickerError = ex.Message;
+        }
+    }
+
+    private void RemoveRecent(string path)
+    {
+        PickerService.RemoveRecentRepo(path);
+        recentRepos = PickerService.GetRecentRepos();
+    }
+
+    // ── Clone from URL ────────────────────────────────────────────
+
+    private async Task OnCloneKeyUp(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter") await CloneAndOpen();
+        else if (e.Key == "Escape") CloseRepoPicker();
+    }
+
+    private async Task CloneAndOpen()
+    {
+        if (string.IsNullOrWhiteSpace(cloneUrl)) return;
+        repoPickerError = "";
+        isCloning = true;
+        cloneCts = new CancellationTokenSource();
+
+        try
+        {
+            var localPath = await PickerService.CloneFromUrl(cloneUrl, cloneCts.Token);
+            GitService.SetRepoPath(localPath);
+            PickerService.AddRecentRepo(GitService.RepoPath);
+            showRepoPicker = false;
+            await LoadData();
+        }
+        catch (OperationCanceledException)
+        {
+            repoPickerError = "Clone cancelled.";
+        }
+        catch (Exception ex)
+        {
+            repoPickerError = ex.Message;
+        }
+        finally
+        {
+            isCloning = false;
         }
     }
 }

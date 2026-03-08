@@ -9,6 +9,7 @@ builder.Services.AddRazorComponents()
 // Determine repo path from command-line args or current directory
 var repoPath = args.Length > 0 ? args[0] : Directory.GetCurrentDirectory();
 builder.Services.AddSingleton(new GitDataService(repoPath));
+builder.Services.AddSingleton<RepoPickerService>();
 
 var app = builder.Build();
 
@@ -24,6 +25,9 @@ app.MapRazorComponents<App>()
 
 // Print startup info and open browser once the server is listening
 var gitService = app.Services.GetRequiredService<GitDataService>();
+var pickerService = app.Services.GetRequiredService<RepoPickerService>();
+if (GitDataService.IsGitRepo(gitService.RepoPath))
+    pickerService.AddRecentRepo(gitService.RepoPath);
 var url = "http://localhost:" + (builder.Configuration["Urls"]?.Split(':').Last() ?? "5077");
 Console.ForegroundColor = ConsoleColor.Cyan;
 Console.WriteLine("GitTools Branch Visualizer");

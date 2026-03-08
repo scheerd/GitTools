@@ -1,80 +1,99 @@
 # GitTools Branch Visualizer
 
-A git branch topology viewer that runs in your browser. Shows branch relationships, merge history, and code flow in an intuitive visual layout.
+A git branch topology viewer that runs in your browser. Shows branch relationships, merge history, and code flow in an intuitive visual layout with a dark VS Code-inspired theme.
 
-## Requirements
+## Quick Start (from zip)
 
-- .NET 10 SDK
-- Git in PATH
+1. Install [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and ensure `git` is in your PATH
+2. Extract the zip
+3. Run:
 
-## Usage
+```powershell
+GitTools.exe "C:\path\to\your\repo"
+```
 
-From the project folder:
+Or double-click `GitTools.exe` to visualize the current directory. The app opens automatically at http://localhost:5077.
+
+Press Ctrl+C to stop the server.
+
+## Quick Start (from source)
 
 ```powershell
 dotnet run -- "C:\path\to\your\repo"
 ```
 
-Omit the path argument to use the current directory. The app starts at http://localhost:5077 and opens automatically.
-
-### Examples
-
-```powershell
-# Specific repo
-dotnet run -- "C:\Users\Hey_You_LLM\Desktop\__SOURCE\CQR\scheerd\EquityAnalysis3"
-
-# Current directory
-dotnet run
-```
-
-Press Ctrl+C to stop the server.
+Omit the path argument to use the current directory.
 
 ## Features
 
-### Toolbar Controls
+### Repository Picker
 
-- **Repo name** (clickable) — Change repository via path input dialog
-- **Branch filter** — Active / All connected / All branches
-- **Expand all** — Toggle to show all collapsed commit groups
-- **Refresh** — Re-export git data from disk
+Click the repo name in the toolbar to open the picker:
+
+- **Local Path** — Type a folder path with autocomplete. Git repos are highlighted in green. Use "Search .git repos below" to recursively find all repos under a folder.
+- **Clone URL** — Paste a GitHub/GitLab/Azure DevOps URL to clone and visualize.
+- **Recent repos** — Previously opened repos are remembered across sessions.
+- **Discovered Nearby** — Auto-scans folders near your recent repos to find sibling projects.
 
 ### Branch Filter Modes
 
-- **Active branches** — Shows only local branches and their matching remotes
-- **All connected branches** — Shows all branches that have cross-branch relationships (merges, forks). Hides stale remote-only branches that are just old bookmarks along a local branch's history.
-- **All branches** — Shows every branch including stale/orphaned remote-only branches
+- **Active branches** — Local branches and their matching remotes
+- **All connected branches** — All branches with cross-branch relationships (merges, forks)
+- **All branches** — Everything including stale remote-only branches
+
+### Visual HEAD Selection
+
+- **HEAD dropdown** — Select any local branch as the visual HEAD (doesn't change the actual repo)
+- **Click a branch tip node** — Sets that branch as HEAD and shows reachability
+- **Reachability dimming** — Commits not reachable from the selected HEAD are dimmed
 
 ### Visual Guide
 
-- **Lanes** (vertical columns): Each local branch gets its own lane, ordered by ancestry (master leftmost, child branches to the right)
-- **Solid bold lines** (cross-lane): Branch creation — a new branch was cut from the parent branch
-- **Dashed faint lines** (cross-lane): Sync merges — pulling another branch's changes in
-- **Dotted vertical lines**: Lane exists but has no commits in that range (e.g., master between merges)
+- **Lanes** (vertical columns): Each local branch gets its own lane, ordered by ancestry (master leftmost)
+- **Solid bold lines** (cross-lane): Branch creation
+- **Dashed faint lines** (cross-lane): Sync merges
+- **Dotted vertical lines**: Lane continuity gaps
 - **White lane**: Master/main branch (always leftmost)
 - **Colored lanes**: Feature branches, each with a unique color
 - **Yellow dot with white ring**: Current HEAD
 - **Large colored dot with ring**: Branch tip
-- **Collapsed groups**: Click "N commits" labels or the square node to expand/collapse linear runs
+- **Blue highlight ring**: Selected commit
+
+### Commit Interaction
+
+- **Click any commit node** — Expands detail below with author, date, full message, and GitHub link
+- **Click collapsed group** (square node or "N commits" label) — Expands the group, shows collapse button
+- **Graph expands** — When a commit detail wraps, the canvas stretches to keep nodes aligned
 
 ### Ahead/Behind Indicators
 
-When a branch is out of sync with its remote, arrows appear below the branch label:
+When a branch is out of sync with its remote:
 - ↑N = commits ahead of remote
 - ↓N = commits behind remote (shown in red)
 
+### Resizable Layout
+
+Drag the handle between the graph and commit panes to resize. Lane spacing adjusts dynamically to fill the graph area.
+
 ## Architecture
 
-Blazor Server app with JS interop for canvas rendering:
-- `Program.cs` — ASP.NET Core host, service registration
-- `Services/GitDataService.cs` — Git data extraction via `git` CLI
-- `Models/GitModels.cs` — Data model (commits, branches, ahead/behind)
-- `Components/Pages/Home.razor` — Main page component (toolbar, state, JS interop)
-- `wwwroot/js/graph.js` — Canvas rendering engine (topology layout, edges, nodes)
-- `wwwroot/app.css` — Dark theme styling
-- `AppVersion.cs` — Version constant
+Blazor Server app (.NET 10) with JS interop for canvas rendering:
 
-### Legacy (master branch)
+| File | Purpose |
+|------|---------|
+| `Program.cs` | ASP.NET Core host, service registration |
+| `Services/GitDataService.cs` | Git data extraction via `git` CLI |
+| `Services/GitRunner.cs` | Static git process helper |
+| `Services/RepoPickerService.cs` | Path autocomplete, recent repos, clone, search |
+| `Models/GitModels.cs` | Data model (commits, branches, ahead/behind) |
+| `Models/RepoPickerModels.cs` | Picker models (recent repos, suggestions) |
+| `Components/Pages/Home.razor` | Main page (toolbar, modal, JS interop) |
+| `wwwroot/js/graph.js` | Canvas rendering engine (layout, edges, nodes, HTML commit list) |
+| `wwwroot/app.css` | Dark theme styling |
+| `AppVersion.cs` | Version constant |
 
-The original zero-dependency version (PowerShell + vanilla HTML) is preserved on the `master` branch:
-- `run.ps1` — PowerShell HTTP server
-- `index.html` — Self-contained HTML/JS/Canvas renderer
+## Version History
+
+- **v2.0.2** — Repository picker (autocomplete, search, clone URL, recent repos, nearby scan), lane assignment fix, chart-expands-with-detail
+- **v2.0.1** — Blazor Server migration, three-pane resizable layout, HEAD selector, reachability dimming, commit detail with GitHub links, group expand/collapse
+- **v1.0** — Original zero-dependency version (PowerShell + vanilla HTML), preserved on `master` branch

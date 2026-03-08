@@ -1,4 +1,7 @@
 bin/
 obj/
+publish/
 *.user
+*.zip
 .vs/
+.claude/
