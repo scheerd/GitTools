@@ -1,0 +1,139 @@
+@page "/"
+@rendermode InteractiveServer
+@using GitTools.Models
+@using GitTools.Services
+@inject GitDataService GitService
+@inject IJSRuntime JS
+
+<PageTitle>GitTools</PageTitle>
+
+<div id="toolbar">
+    <h1>GitTools</h1>
+    <span class="info">
+        <span class="repo-name" title="Click to change repository" @onclick="PickRepo">@repoName</span>
+    </span>
+    <span class="info">HEAD: <span class="branch-name">@branchName</span></span>
+    <select @bind="filterMode" @bind:after="Redraw">
+        <option value="active">Active branches</option>
+        <option value="connected">All connected branches</option>
+        <option value="all">All branches</option>
+    </select>
+    <label class="expand-label">
+        <input type="checkbox" @bind="expandAll" @bind:after="Redraw" /> Expand all
+    </label>
+    <button @onclick="Refresh">Refresh</button>
+    <span class="export-time">@exportTime</span>
+</div>
+
+<div id="graph-container">
+    <canvas id="graph"></canvas>
+</div>
+
+<div class="version-label">v@(GitTools.AppVersion.Version)</div>
+
+@if (showRepoPicker)
+{
+    <div class="modal-overlay" @onclick="CloseRepoPicker">
+        <div class="modal-dialog" @onclick:stopPropagation="true">
+            <h3>Enter repository path</h3>
+            <input type="text" @bind="repoPickerPath" @onkeyup="OnRepoPickerKey" placeholder="C:\path\to\repo" />
+            @if (!string.IsNullOrEmpty(repoPickerError))
+            {
+                <div class="picker-error">@repoPickerError</div>
+            }
+            <div class="modal-buttons">
+                <button @onclick="ConfirmRepoPicker">Open</button>
+                <button class="btn-cancel" @onclick="CloseRepoPicker">Cancel</button>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    private GitData? gitData;
+    private string repoName = "";
+    private string branchName = "";
+    private string exportTime = "";
+    private string filterMode = "active";
+    private bool expandAll;
+
+    private bool showRepoPicker;
+    private string repoPickerPath = "";
+    private string repoPickerError = "";
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            await LoadData();
+        }
+    }
+
+    private async Task LoadData()
+    {
+        gitData = GitService.Export();
+        UpdateHeader();
+        StateHasChanged();
+        await SendDataToJs();
+    }
+
+    private async Task Refresh()
+    {
+        await LoadData();
+    }
+
+    private async Task Redraw()
+    {
+        await SendDataToJs();
+    }
+
+    private void UpdateHeader()
+    {
+        if (gitData == null) return;
+        repoName = gitData.RepoName;
+        branchName = !string.IsNullOrEmpty(gitData.CurrentBranch) ? gitData.CurrentBranch : gitData.HeadCommit;
+        exportTime = "Exported: " + gitData.ExportTime;
+    }
+
+    private async Task SendDataToJs()
+    {
+        if (gitData == null) return;
+        await JS.InvokeVoidAsync("gitGraph.draw", gitData, filterMode, expandAll);
+    }
+
+    private void PickRepo()
+    {
+        repoPickerPath = GitService.RepoPath;
+        repoPickerError = "";
+        showRepoPicker = true;
+    }
+
+    private void CloseRepoPicker()
+    {
+        showRepoPicker = false;
+    }
+
+    private async Task OnRepoPickerKey(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter")
+            await ConfirmRepoPicker();
+        else if (e.Key == "Escape")
+            CloseRepoPicker();
+    }
+
+    private async Task ConfirmRepoPicker()
+    {
+        repoPickerError = "";
+        try
+        {
+            GitService.SetRepoPath(repoPickerPath);
+            showRepoPicker = false;
+            expandAll = false;
+            await LoadData();
+        }
+        catch (Exception ex)
+        {
+            repoPickerError = ex.Message;
+        }
+    }
+}
