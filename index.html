@@ -1,0 +1,588 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>GitTools Branch Visualizer</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: 'Segoe UI', Consolas, monospace; background: #1e1e1e; color: #d4d4d4; }
+#toolbar {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 100;
+    background: #252526; border-bottom: 1px solid #3c3c3c; padding: 8px 16px;
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+}
+#toolbar h1 { font-size: 14px; color: #569cd6; }
+.info { font-size: 12px; }
+.repo-name { color: #dcdcaa; }
+.branch-name { color: #4ec9b0; }
+.export-time { color: #6a9955; font-size: 11px; }
+#toolbar button {
+    background: #0e639c; color: white; border: none; padding: 5px 14px;
+    border-radius: 3px; cursor: pointer; font-size: 12px;
+}
+#toolbar button:hover { background: #1177bb; }
+#toolbar select {
+    background: #3c3c3c; color: #d4d4d4; border: 1px solid #555;
+    padding: 2px 6px; font-size: 11px; border-radius: 3px;
+}
+#graph-container { margin-top: 44px; padding: 16px; overflow: auto; }
+canvas { display: block; cursor: default; }
+</style>
+</head>
+<body>
+<div id="toolbar">
+    <h1>GitTools</h1>
+    <span class="info"><span class="repo-name" id="repoName"></span></span>
+    <span class="info">HEAD: <span class="branch-name" id="branchName"></span></span>
+    <select id="branchFilter">
+        <option value="active">Active branches</option>
+        <option value="connected">All connected branches</option>
+        <option value="all">All branches</option>
+    </select>
+    <button onclick="refresh()">Refresh</button>
+    <span class="export-time" id="exportTime"></span>
+</div>
+<div id="graph-container">
+    <canvas id="graph"></canvas>
+</div>
+
+<script>
+const COLORS = [
+    '#ffffff','#4ec9b0','#dcdcaa','#ce9178','#c586c0',
+    '#4fc1ff','#d16969','#6a9955','#b5cea8','#d7ba7d'
+];
+const NODE_R = 4;
+const COL_W = 18;
+const ROW_H = 22;
+const LEFT_PAD = 16;
+const TOP_PAD = 10;
+
+let gitData = null;
+let expandedGroups = new Set();
+
+async function loadData() {
+    gitData = await (await fetch('/git-data.json')).json();
+    updateHeader(); draw();
+}
+async function refresh() {
+    gitData = await (await fetch('/refresh')).json();
+    updateHeader(); draw();
+}
+function updateHeader() {
+    document.getElementById('repoName').textContent = gitData.repoName;
+    document.getElementById('branchName').textContent = gitData.currentBranch || gitData.headCommit;
+    document.getElementById('exportTime').textContent = 'Exported: ' + gitData.exportTime;
+}
+
+function shorten(hash, map) { const s = hash.substring(0,7); return map[s] ? s : hash; }
+
+function draw() {
+    const filterMode = document.getElementById('branchFilter').value;
+    const allBranches = gitData.branches;
+    let branches;
+    if (filterMode === 'active') {
+        const ln = new Set(allBranches.filter(b => !b.remote).map(b => b.name));
+        branches = allBranches.filter(b => !b.remote || ln.has(b.name.replace(/^origin\//, '')));
+    } else {
+        // 'all' and 'connected' both start with all branches; 'connected' filters later
+        branches = allBranches;
+    }
+
+    // Build maps
+    const cMap = {};
+    const childMap = {};
+    gitData.commits.forEach(c => { cMap[c.hash] = c; childMap[c.hash] = []; });
+    gitData.commits.forEach(c => {
+        (c.parents||[]).forEach(p => {
+            const ps = shorten(p, cMap);
+            if (childMap[ps]) childMap[ps].push(c.hash);
+        });
+    });
+
+    // For 'connected' mode: filter out remote-only branches that are just stale bookmarks
+    // along a local branch's history (their tip sits on a local branch's first-parent chain).
+    // Keep remote-only branches that have their own independent commits not on any local branch.
+    if (filterMode === 'connected') {
+        // Build the set of all commits on any local branch's first-parent chain
+        const localChainCommits = new Set();
+        branches.filter(b => !b.remote).forEach(br => {
+            let h = shorten(br.tip, cMap);
+            while (h) {
+                if (!cMap[h] || localChainCommits.has(h)) break;
+                localChainCommits.add(h);
+                const c = cMap[h];
+                h = (c.parents && c.parents.length) ? shorten(c.parents[0], cMap) : null;
+            }
+        });
+        // A remote-only branch is "independent" (hide it) if its tip is on a local chain
+        // AND it has no exclusive commits with merges from outside that chain
+        const connectedBranches = new Set();
+        branches.filter(b => !b.remote).forEach(b => connectedBranches.add(b.name));
+        const remoteOnly = branches.filter(b => b.remote && !connectedBranches.has(b.name.replace(/^origin\//, '')));
+        remoteOnly.forEach(br => {
+            const tipH = shorten(br.tip, cMap);
+            if (localChainCommits.has(tipH)) {
+                // Tip is on a local branch's chain — just a stale bookmark, skip it
+                return;
+            }
+            // Tip is NOT on any local chain — has independent commits, include it
+            connectedBranches.add(br.name);
+        });
+        branches = branches.filter(b => connectedBranches.has(b.name) || connectedBranches.has(b.name.replace(/^origin\//, '')));
+    }
+
+    // Reachability
+    const tips = new Set(branches.map(b => b.tip));
+    const reach = new Set();
+    function walk(h) { if (reach.has(h)) return; reach.add(h); const c=cMap[h]; if(c)(c.parents||[]).forEach(p=>walk(shorten(p,cMap))); }
+    tips.forEach(t => walk(t));
+    const commits = gitData.commits.filter(c => reach.has(c.hash));
+
+    // Find interesting commits (tips, forks, merges, roots, children-of-forks)
+    const forks = new Set();
+    commits.forEach(c => { if ((childMap[c.hash]||[]).filter(k=>reach.has(k)).length > 1) forks.add(c.hash); });
+    const interesting = new Set();
+    commits.forEach(c => {
+        if (tips.has(c.hash) || forks.has(c.hash)) interesting.add(c.hash);
+        if ((c.parents||[]).length !== 1) interesting.add(c.hash);
+        (c.parents||[]).forEach(p => { if (forks.has(shorten(p,cMap))) interesting.add(c.hash); });
+    });
+
+    // Build display list: interesting commits shown, linear runs collapsed
+    const displayNodes = []; // {type:'commit',commit} or {type:'group',commits,id}
+    let group = [];
+    commits.forEach(c => {
+        if (interesting.has(c.hash)) {
+            if (group.length) { displayNodes.push({type:'group', commits:group, id:'g_'+group[0].hash}); group=[]; }
+            displayNodes.push({type:'commit', commit:c});
+        } else {
+            group.push(c);
+        }
+    });
+    if (group.length) displayNodes.push({type:'group', commits:group, id:'g_'+group[0].hash});
+
+    // Flatten for rendering (expand groups if toggled)
+    const rows = []; // each: {hash, commit, isGroupLabel, groupId, groupCount, lane}
+    displayNodes.forEach(n => {
+        if (n.type === 'commit') {
+            rows.push({hash: n.commit.hash, commit: n.commit});
+        } else if (expandedGroups.has(n.id)) {
+            n.commits.forEach(c => rows.push({hash: c.hash, commit: c}));
+            rows.push({isGroupLabel: true, groupId: n.id, groupCount: n.commits.length, label: `collapse ${n.commits.length} commits`, hash: '_collapse_'+n.id, parentLane: null});
+        } else {
+            const first = n.commits[0], last = n.commits[n.commits.length-1];
+            rows.push({isGroupLabel: true, groupId: n.id, groupCount: n.commits.length, label: `${n.commits.length} commits`, hash: '_group_'+n.id, firstHash: first.hash, lastHash: last.hash, commit: first, lastCommit: last});
+        }
+    });
+
+    // Assign lanes
+    const laneMap = {};
+    let laneCount = 0;
+    const branchColor = {};
+    const rawNames = [...new Set(branches.filter(b=>!b.remote).map(b=>b.name))];
+
+    // Build branch ancestry tree to order lanes: parent branches before children
+    // For each branch, find which other branch's tip is the closest ancestor of this branch's tip
+    const brTipMap = {}; // brName -> shortened tip hash
+    rawNames.forEach(brName => {
+        const br = branches.find(b => b.name===brName && !b.remote);
+        if (br) brTipMap[brName] = shorten(br.tip, cMap);
+    });
+
+    // Build ancestor sets: for each branch, collect all commit hashes on its first-parent chain
+    const brAncestors = {};
+    rawNames.forEach(brName => {
+        const ancestors = new Set();
+        let h = brTipMap[brName];
+        while (h) {
+            h = shorten(h, cMap);
+            if (!cMap[h] || ancestors.has(h)) break;
+            ancestors.add(h);
+            const c = cMap[h];
+            h = (c.parents && c.parents.length) ? c.parents[0] : null;
+        }
+        brAncestors[brName] = ancestors;
+    });
+
+    // Find parent branch for each branch: the branch whose tip is on this branch's ancestor chain,
+    // with the shallowest depth (most recent fork point)
+    const brParent = {}; // brName -> parent brName
+    const brChildren = {}; // brName -> [child brNames]
+    rawNames.forEach(n => { brChildren[n] = []; });
+    rawNames.forEach(brName => {
+        let bestParent = null, bestDepth = Infinity;
+        rawNames.forEach(otherName => {
+            if (otherName === brName) return;
+            const otherTip = brTipMap[otherName];
+            if (!brAncestors[brName].has(otherTip)) return;
+            // otherName's tip is an ancestor of brName — count depth
+            let depth = 0, h = brTipMap[brName];
+            while (h) {
+                h = shorten(h, cMap);
+                if (h === otherTip) break;
+                if (!cMap[h]) { depth = Infinity; break; }
+                depth++;
+                const c = cMap[h];
+                h = (c.parents && c.parents.length) ? c.parents[0] : null;
+            }
+            if (depth < bestDepth) { bestDepth = depth; bestParent = otherName; }
+        });
+        brParent[brName] = bestParent;
+    });
+    // Build children lists
+    rawNames.forEach(brName => {
+        if (brParent[brName]) brChildren[brParent[brName]].push(brName);
+    });
+    // Sort children by fork point depth (oldest fork first = deeper in commit list = higher index)
+    const commitIdx = {};
+    commits.forEach((c, i) => { commitIdx[c.hash] = i; });
+    rawNames.forEach(brName => {
+        brChildren[brName].sort((a, b) => {
+            // Sort by tip position in commit list — older tips (higher index) first
+            return (commitIdx[brTipMap[b]] || 0) - (commitIdx[brTipMap[a]] || 0);
+        });
+    });
+
+    // DFS traversal from roots to produce lane order
+    const localNames = [];
+    const roots = rawNames.filter(n => !brParent[n]);
+    // Ensure master/main is first root
+    const masterName = roots.find(n => n === 'master' || n === 'main');
+    if (masterName) {
+        roots.splice(roots.indexOf(masterName), 1);
+        roots.unshift(masterName);
+    }
+    function dfsOrder(name) {
+        localNames.push(name);
+        (brChildren[name] || []).forEach(child => dfsOrder(child));
+    }
+    roots.forEach(r => dfsOrder(r));
+    // Add any branches not reached (shouldn't happen, but safety)
+    rawNames.forEach(n => { if (!localNames.includes(n)) localNames.push(n); });
+
+    // First pass: allocate a lane for every branch and reserve its tip commit
+    const branchTips = {};
+    localNames.forEach(brName => {
+        const br = branches.find(b => b.name===brName && !b.remote);
+        if (!br) return;
+        const lane = laneCount++;
+        branchColor[brName] = COLORS[lane % COLORS.length];
+        const tipH = shorten(br.tip, cMap);
+        branchTips[brName] = { lane, tipHash: tipH };
+        if (cMap[tipH] && laneMap[tipH] === undefined) {
+            laneMap[tipH] = lane;
+        }
+    });
+    // Second pass: walk first-parent chains, claiming unclaimed commits
+    localNames.forEach(brName => {
+        const bt = branchTips[brName];
+        if (!bt) return;
+        let h = bt.tipHash;
+        while (h) {
+            h = shorten(h, cMap);
+            if (!cMap[h]) break;
+            if (laneMap[h] !== undefined && laneMap[h] !== bt.lane) break;
+            if (laneMap[h] === undefined) laneMap[h] = bt.lane;
+            const c = cMap[h];
+            h = (c.parents && c.parents.length) ? c.parents[0] : null;
+        }
+    });
+    commits.forEach(c => { if (laneMap[c.hash] === undefined) laneMap[c.hash] = 0; });
+    if (laneCount === 0) laneCount = 1;
+
+    // Measure branch name widths to compute left margin for graph
+    const canvas = document.getElementById('graph');
+    const tmpCtx = canvas.getContext('2d');
+    tmpCtx.font = 'bold 10px Segoe UI';
+    let maxNameW = 0;
+    localNames.forEach(n => { const w = tmpCtx.measureText(n).width; if (w > maxNameW) maxNameW = w; });
+    const graphLeft = maxNameW + 12; // left margin for branch labels
+
+    // Positions
+    const pos = {};
+    rows.forEach((r, i) => {
+        const lane = r.commit ? (laneMap[r.commit.hash] || 0) : 0;
+        r.lane = lane;
+        pos[r.hash] = { x: graphLeft + lane * COL_W + COL_W/2, y: TOP_PAD + i * ROW_H, lane };
+    });
+
+    // For collapsed groups, also register position for the first/last commit hash (for edge drawing)
+    rows.forEach(r => {
+        if (r.isGroupLabel && r.firstHash) {
+            pos[r.firstHash] = pos[r.hash];
+            pos[r.lastHash] = pos[r.hash];
+        }
+    });
+
+    // Canvas setup
+    const labelX = graphLeft + laneCount * COL_W + 12;
+    const width = labelX + 700;
+    const height = TOP_PAD + rows.length * ROW_H + 40;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    canvas.style.width = width + 'px';
+    canvas.style.height = height + 'px';
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, width, height);
+
+    // Draw edges — helper to draw one edge
+    function drawEdge(p1, p2, pIdx) {
+        if (!p1 || !p2) return;
+        const crossLane = p1.x !== p2.x;
+        // Cross-lane edge types:
+        // 1. Branch creation (pIdx=0, leftward): child's first parent is in another lane = branched from there. BOLD.
+        // 2. Merge back to trunk (pIdx>0, leftward): child pulled in a branch as 2nd+ parent. BOLD.
+        //    Wait — pIdx>0 leftward means the commit on the RIGHT lane pulled in master (LEFT) as a sync.
+        //    pIdx=0 leftward means the commit's main lineage traces to the LEFT lane = branch creation.
+        // Correct: bold = pIdx=0 AND leftward (true branch creation / main lineage cross)
+        //          dashed = everything else cross-lane (syncs, pulls)
+        const leftward = crossLane && p2.lane < p1.lane;
+        const isMajor = crossLane && leftward && pIdx === 0;
+        // Color = the non-trunk branch (higher lane number = the feature branch)
+        const color = crossLane ? COLORS[Math.max(p1.lane, p2.lane) % COLORS.length] : COLORS[p1.lane % COLORS.length];
+        ctx.strokeStyle = crossLane ? color : (pIdx === 0 ? color : '#666');
+        ctx.lineWidth = isMajor ? 2.5 : (crossLane ? 1.5 : (pIdx === 0 ? 2 : 1.5));
+        ctx.globalAlpha = (crossLane && !isMajor) ? 0.5 : (pIdx === 0 || crossLane ? 0.8 : 0.5);
+        if (crossLane && !isMajor) ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        if (!crossLane) {
+            ctx.lineTo(p2.x, p2.y);
+        } else {
+            const midY = (p1.y + p2.y) / 2;
+            ctx.bezierCurveTo(p1.x, midY, p2.x, midY, p2.x, p2.y);
+        }
+        ctx.stroke();
+        if (crossLane && !isMajor) ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+    }
+
+    // Draw edges for visible commits
+    rows.forEach(r => {
+        if (r.isGroupLabel || !r.commit) return;
+        const c = r.commit;
+        const p1 = pos[r.hash];
+        if (!p1) return;
+        (c.parents||[]).forEach((pFull, pIdx) => {
+            const pH = shorten(pFull, cMap);
+            let p2 = pos[pH] || pos[pFull];
+            drawEdge(p1, p2, pIdx);
+        });
+    });
+
+    // Draw edges for collapsed groups (connect last commit's parents downward)
+    rows.forEach(r => {
+        if (!r.isGroupLabel || !r.lastCommit) return;
+        const p1 = pos[r.hash];
+        if (!p1) return;
+        (r.lastCommit.parents||[]).forEach((pFull, pIdx) => {
+            const pH = shorten(pFull, cMap);
+            let p2 = pos[pH] || pos[pFull];
+            drawEdge(p1, p2, pIdx);
+        });
+    });
+
+    // Draw collapsed group vertical lines
+    rows.forEach(r => {
+        if (!r.isGroupLabel || !r.commit) return;
+        const p = pos[r.hash];
+        if (!p) return;
+        const lane = laneMap[r.commit.hash] || 0;
+        const color = COLORS[lane % COLORS.length];
+        // Draw a dashed line segment
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.globalAlpha = 0.4;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y - ROW_H/2 + 4);
+        ctx.lineTo(p.x, p.y + ROW_H/2 - 4);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+    });
+
+    // Draw lane continuity lines (dotted vertical for lanes with gaps, e.g. master between merges)
+    // For each lane, find topmost and bottommost commit rows, then draw dotted line through gaps
+    for (let lane = 0; lane < laneCount; lane++) {
+        // Collect y positions of rows that belong to this lane
+        const laneYs = [];
+        rows.forEach(r => {
+            if (r.lane === lane) {
+                const p = pos[r.hash];
+                if (p) laneYs.push(p.y);
+            }
+        });
+        if (laneYs.length < 2) continue;
+        const minY = Math.min(...laneYs);
+        const maxY = Math.max(...laneYs);
+        const laneX = graphLeft + lane * COL_W + COL_W / 2;
+        const color = COLORS[lane % COLORS.length];
+        // Sort lane Y positions to find gaps
+        laneYs.sort((a, b) => a - b);
+        for (let i = 0; i < laneYs.length - 1; i++) {
+            const gap = laneYs[i + 1] - laneYs[i];
+            if (gap > ROW_H * 1.5) {
+                // There's a gap — draw dotted line
+                ctx.strokeStyle = color;
+                ctx.lineWidth = 1;
+                ctx.globalAlpha = 0.25;
+                ctx.setLineDash([2, 4]);
+                ctx.beginPath();
+                ctx.moveTo(laneX, laneYs[i] + NODE_R + 2);
+                ctx.lineTo(laneX, laneYs[i + 1] - NODE_R - 2);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.globalAlpha = 1;
+            }
+        }
+    }
+
+    // Build ahead/behind lookup
+    const abMap = {};
+    if (gitData.aheadBehind) gitData.aheadBehind.forEach(a => { abMap[a.branch] = a; });
+
+    // Draw lane labels at each lane's first (topmost) row
+    const laneLabeled = new Set();
+    rows.forEach(r => {
+        if (r.isGroupLabel || !r.commit) return;
+        const lane = laneMap[r.commit.hash] || 0;
+        if (laneLabeled.has(lane)) return;
+        laneLabeled.add(lane);
+        const p = pos[r.hash];
+        if (!p) return;
+        const name = localNames[lane] || '';
+        if (!name) return;
+        const color = COLORS[lane % COLORS.length];
+        ctx.font = 'bold 10px Segoe UI';
+        ctx.textAlign = 'right';
+        // Branch name
+        ctx.fillStyle = color;
+        ctx.fillText(name, graphLeft - 6, p.y + 3);
+        // Ahead/behind indicators below the name
+        const ab = abMap[name];
+        if (ab && (ab.ahead > 0 || ab.behind > 0)) {
+            ctx.font = '9px Consolas';
+            let abText = '';
+            if (ab.ahead > 0) abText += '\u2191' + ab.ahead;
+            if (ab.behind > 0) abText += (abText ? ' ' : '') + '\u2193' + ab.behind;
+            ctx.fillStyle = ab.behind > 0 ? '#f14c4c' : '#4fc1ff';
+            ctx.fillText(abText, graphLeft - 6, p.y + 14);
+        }
+        ctx.textAlign = 'left';
+    });
+
+    // Draw nodes and labels
+    rows.forEach(r => {
+        const p = pos[r.hash];
+        if (!p) return;
+
+        if (r.isGroupLabel) {
+            // Collapsed group — small square node
+            const lane = r.commit ? (laneMap[r.commit.hash]||0) : 0;
+            const color = COLORS[lane % COLORS.length];
+            ctx.fillStyle = color;
+            ctx.globalAlpha = 0.5;
+            ctx.fillRect(p.x - 4, p.y - 4, 8, 8);
+            ctx.globalAlpha = 1;
+            // Label
+            ctx.fillStyle = '#666';
+            ctx.font = '10px Segoe UI';
+            ctx.textAlign = 'left';
+            ctx.fillText(r.label, labelX, p.y + 3);
+            // Store clickable area
+            r._clickX = labelX; r._clickY = p.y - 8; r._clickW = 200; r._clickH = 16;
+            r._dotX = p.x - 8; r._dotY = p.y - 8; r._dotW = 16; r._dotH = 16;
+            return;
+        }
+
+        const c = r.commit;
+        const lane = laneMap[c.hash] || 0;
+        const color = COLORS[lane % COLORS.length];
+        const isTip = tips.has(c.hash);
+        const isHead = c.hash === gitData.headCommit;
+        const isMerge = (c.parents||[]).length > 1;
+
+        // Node circle
+        const rad = isTip ? NODE_R+2 : (isMerge ? NODE_R+1 : NODE_R);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, rad, 0, Math.PI*2);
+        ctx.fillStyle = isHead ? '#f0f000' : (isTip ? color : '#aaa');
+        ctx.fill();
+        if (isHead || isTip) {
+            ctx.strokeStyle = isHead ? '#fff' : 'rgba(255,255,255,0.5)';
+            ctx.lineWidth = isHead ? 2 : 1.5;
+            ctx.stroke();
+        }
+
+        // Hash
+        ctx.fillStyle = '#dcdcaa';
+        ctx.font = '11px Consolas';
+        ctx.textAlign = 'left';
+        ctx.fillText(c.hash, labelX, p.y + 4);
+
+        // Branch tags
+        let tagX = labelX + 62;
+        const tipsHere = branches.filter(b => b.tip === c.hash);
+        tipsHere.forEach(t => {
+            const tColor = branchColor[t.name] || branchColor[t.name.replace(/^origin\//,'')] || '#888';
+            const label = t.name;
+            ctx.font = 'bold 10px Segoe UI';
+            const tw = ctx.measureText(label).width + 10;
+            // Tag background
+            ctx.fillStyle = t.remote ? '#2a2a2a' : '#1e3a5f';
+            ctx.strokeStyle = tColor;
+            ctx.lineWidth = 1;
+            roundRect(ctx, tagX, p.y - 8, tw, 16, 3);
+            ctx.fill(); ctx.stroke();
+            ctx.fillStyle = t.remote ? '#888' : tColor;
+            ctx.fillText(label, tagX + 5, p.y + 3);
+            tagX += tw + 4;
+        });
+
+        // Message
+        const msg = c.message.length > 90 ? c.message.substring(0,87)+'...' : c.message;
+        ctx.fillStyle = '#777';
+        ctx.font = '11px Segoe UI';
+        ctx.fillText(msg, tagX + 4, p.y + 4);
+    });
+
+    // Click handler for collapsed groups
+    canvas._rows = rows;
+    canvas._pos = pos;
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y);
+    ctx.quadraticCurveTo(x+w,y,x+w,y+r); ctx.lineTo(x+w,y+h-r);
+    ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h); ctx.lineTo(x+r,y+h);
+    ctx.quadraticCurveTo(x,y+h,x,y+h-r); ctx.lineTo(x,y+r);
+    ctx.quadraticCurveTo(x,y,x+r,y);
+    ctx.closePath();
+}
+
+document.getElementById('graph').addEventListener('click', function(e) {
+    if (!this._rows) return;
+    const rect = this.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    for (const r of this._rows) {
+        if (!r.isGroupLabel) continue;
+        // Check click on label or dot
+        if ((r._clickX && mx >= r._clickX && mx <= r._clickX+r._clickW && my >= r._clickY && my <= r._clickY+r._clickH) ||
+            (r._dotX && mx >= r._dotX && mx <= r._dotX+r._dotW && my >= r._dotY && my <= r._dotY+r._dotH)) {
+            if (expandedGroups.has(r.groupId)) expandedGroups.delete(r.groupId);
+            else expandedGroups.add(r.groupId);
+            draw();
+            return;
+        }
+    }
+});
+
+document.getElementById('branchFilter').addEventListener('change', () => { expandedGroups.clear(); draw(); });
+window.addEventListener('load', loadData);
+</script>
+</body>
+</html>
